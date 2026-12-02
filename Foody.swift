@@ -10,10 +10,33 @@ struct Comment: Decodable, Identifiable { let id:Int; let author,body:String }
 struct Meal: Decodable, Identifiable {
     let id,uni,name,restaurant,icon:String
     let low,high,minutes,full:Int
-    let counts:[Int]
+    let counts,sampleCounts:[Int]
+    let sampleFull:Int
+    let reportedLow,reportedHigh:Int?
     let mine:Ballot?
     let comments:[Comment]
     var total:Int { counts.reduce(0,+) }
+    var displayCounts:[Int] { total == 0 ? sampleCounts : counts }
+    var displayTotal:Int { displayCounts.reduce(0,+) }
+    var displayFilling:Int { total == 0 ? sampleFull : full }
+    var spendingLow:Int { reportedLow ?? low }
+    var spendingHigh:Int { reportedHigh ?? high }
+    var spendingText:String {
+        spendingLow == spendingHigh ? "₹\(spendingLow)" : "₹\(spendingLow)–₹\(spendingHigh)"
+    }
+    var priceSource:String {
+        total == 0 ? "Sample dine-in spend" : "\(total) recorded " + (total == 1 ? "report" : "reports")
+    }
+    func budgetFit(_ budget:Int) -> BudgetFit {
+        if spendingHigh <= budget { return .within }
+        if spendingLow <= budget { return .varies }
+        return .over
+    }
+}
+enum BudgetFit: String, CaseIterable {
+    case within = "Within budget estimate"
+    case varies = "May go over budget"
+    case over = "Above budget estimate"
 }
 struct Profile: Decodable { let name:String; let uni:String?; let budget:Int }
 struct Snapshot: Decodable { let universities:[String]; let meals:[Meal]; let profile:Profile }
@@ -101,7 +124,7 @@ struct BudgetControl:View {
         let budget=store.state?.profile.budget ?? 200
         VStack(alignment:.leading,spacing:8){
             Label("Lunch budget per person",systemImage:"fork.knife").font(.headline)
-            Stepper(value:Binding(get:{budget},set:{value in Task{await store.request("/profile",["budget":value])}}),in:100...250,step:50){
+            Stepper(value:Binding(get:{budget},set:{value in Task{await store.request("/profile",["budget":value])}}),in:50...500,step:10){
                 Text("₹\(budget)").font(.system(size:46,weight:.bold,design:.rounded)).monospacedDigit()
             }.disabled(store.busy)
         }.padding(20).foregroundStyle(.black).background(Color(red:1,green:0.83,blue:0.65),in:RoundedRectangle(cornerRadius:24))
@@ -110,19 +133,60 @@ struct BudgetControl:View {
 struct Explore:View {
     @EnvironmentObject var store:Store
     var body:some View {
-        let choices=store.personalMeals.filter{$0.high <= (store.state?.profile.budget ?? 200)}
+        let budget=store.state?.profile.budget ?? 200
+        let meals=store.personalMeals
         List{
             NavigationLink{Universities()}label:{Label(store.state?.profile.uni ?? "Choose university",systemImage:"location.fill")}
             BudgetControl().listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
-            Section("Meals in budget"){ForEach(choices){m in NavigationLink{Dish(id:m.id)}label:{MealLabel(meal:m)}}
-                if choices.isEmpty{Text("Raise your budget to see more meals.").foregroundStyle(.secondary)}}
-            Text("Demo restaurant listings and starting votes. New votes and comments are shared through your Foody server.").font(.footnote).foregroundStyle(.secondary)
+            Section {
+                Text("Compare dine-in spend per person and see whether students found the meal filling. Prices are estimates, not guaranteed bills.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+            if meals.isEmpty {
+                Section {Text("No meals for this campus yet.").foregroundStyle(.secondary)}
+            } else {
+                ForEach(BudgetFit.allCases,id:\.self){fit in
+                    let choices=meals.filter{$0.budgetFit(budget)==fit}.sorted {
+                        if $0.spendingHigh == $1.spendingHigh { return $0.id < $1.id }
+                        return $0.spendingHigh < $1.spendingHigh
+                    }
+                    if !choices.isEmpty || fit == .within {
+                        Section(fit.rawValue){
+                            if choices.isEmpty {
+                                Text("No listed price range fits entirely under this cap. Compare the options below.")
+                                    .foregroundStyle(.secondary)
+                            }
+                            ForEach(choices){m in
+                                NavigationLink{Dish(id:m.id)}label:{MealLabel(meal:m,budget:budget)}
+                            }
+                        }
+                    }
+                }
+            }
+            Text("Prototype: venues, walk times and sample votes are illustrative. Recorded votes and comments come from the connected Foody server.")
+                .font(.footnote).foregroundStyle(.secondary)
         }.navigationTitle("Foody").refreshable{await store.request()}
     }
 }
 struct MealLabel:View{
     let meal:Meal
-    var body:some View{HStack(spacing:12){Text(meal.icon).font(.largeTitle).accessibilityHidden(true);VStack(alignment:.leading,spacing:4){Text(meal.name).font(.headline);Text("\(meal.restaurant) · \(meal.minutes) min walk").font(.caption).foregroundStyle(.secondary);Text("₹\(meal.low)–\(meal.high)").font(.subheadline.bold()).foregroundStyle(spice)}}.padding(.vertical,4)}
+    let budget:Int
+    var body:some View{
+        HStack(alignment:.top,spacing:12){
+            Text(meal.icon).font(.largeTitle).accessibilityHidden(true)
+            VStack(alignment:.leading,spacing:4){
+                Text(meal.name).font(.headline)
+                Text("\(meal.restaurant) · \(meal.minutes) min walk (sample)").font(.caption).foregroundStyle(.secondary)
+                Text(meal.spendingText).font(.subheadline.bold()).foregroundStyle(spice)
+                Text("\(meal.priceSource) · \(meal.budgetFit(budget).rawValue)")
+                    .font(.caption).foregroundStyle(.secondary)
+                if meal.total > 0 {
+                    Text("\(meal.full) of \(meal.total) found it filling")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }.padding(.vertical,4).accessibilityElement(children:.combine)
+    }
 }
 struct Dish:View{
     let id:String
@@ -132,16 +196,26 @@ struct Dish:View{
     var body:some View{
         if let m=store.state?.meals.first(where:{$0.id==id}){
             List{
-                Section{MealLabel(meal:m);Text("Reported spend per person, including tax.").font(.footnote)}
-                Section("Student verdicts"){
+                Section{
+                    MealLabel(meal:m,budget:store.state?.profile.budget ?? 200)
+                    Text("Reported prices are what students entered for one person, including tax. Add-ons and prices can vary.").font(.footnote)
+                }
+                Section(m.total == 0 ? "Sample verdicts" : "Recorded verdicts"){
+                    if m.total == 0 {
+                        Text("Illustrative votes only. Your first report replaces this sample in the chart.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if m.total < 3 {
+                        Text("Early signal: fewer than 3 real reports.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Button{withAnimation(.spring(duration:0.4)){expanded.toggle()}}label:{
                         VStack{Chart(Array(verdicts.indices),id:\.self){i in
-                            SectorMark(angle:.value("Votes",m.counts[i]),innerRadius:.ratio(0.52),angularInset:expanded ? 4:1).foregroundStyle([spice,Color.green,Color.yellow][i])
-                        }.frame(height:expanded ? 206:128).chartBackground{_ in Text("\(m.total)").font(.title.bold())}
+                            SectorMark(angle:.value("Votes",m.displayCounts[i]),innerRadius:.ratio(0.52),angularInset:expanded ? 4:1).foregroundStyle([spice,Color.green,Color.yellow][i])
+                        }.frame(height:expanded ? 206:128).chartBackground{_ in Text("\(m.displayTotal)").font(.title.bold())}
                         Text(expanded ? "Collapse breakdown":"Expand breakdown").font(.caption.bold())}
                     }
-                    ForEach(verdicts.indices,id:\.self){i in LabeledContent(verdicts[i],value:expanded ? "\(m.counts[i]) of \(m.total)":"\(m.counts[i])")}
-                    Label("\(m.full) of \(m.total) found it filling",systemImage:"fork.knife")
+                    ForEach(verdicts.indices,id:\.self){i in LabeledContent(verdicts[i],value:expanded ? "\(m.displayCounts[i]) of \(m.displayTotal)":"\(m.displayCounts[i])")}
+                    Label("\(m.displayFilling) of \(m.displayTotal) found it filling",systemImage:"fork.knife")
                 }
                 Button(m.mine==nil ? "Vote on this dish":"Edit your vote"){voting=true}
                 NavigationLink{Discussion(id:id)}label:{Label("Discussion (\(m.comments.count))",systemImage:"bubble.left.and.bubble.right")}
@@ -158,7 +232,7 @@ struct VoteForm:View{
     @Local private var full:Bool?
     init(_ meal:Meal){self.meal=meal;_choice=Local(initialValue:meal.mine?.verdict);_paid=Local(initialValue:meal.mine.map{String($0.paid)} ?? "");_full=Local(initialValue:meal.mine?.filling)}
     var body:some View{NavigationStack{Form{
-        Section(meal.name){TextField("Amount you paid (₹)",text:$paid).keyboardType(.numberPad)}
+        Section(meal.name){TextField("Paid per person incl. tax (₹)",text:$paid).keyboardType(.numberPad)}
         Section("Was it filling?"){Picker("Portion",selection:$full){Text("Choose").tag(nil as Bool?);Text("Yes").tag(true as Bool?);Text("No").tag(false as Bool?)}.pickerStyle(.segmented)}
         Section("Your verdict"){ForEach(verdicts,id:\.self){v in Button{choice=v}label:{HStack{Text(v);Spacer();if choice==v{Image(systemName:"checkmark")}}}}}
         Button("Save vote"){if let choice,let amount=Int(paid),let full{Task{if await store.request("/vote",["meal":meal.id,"verdict":choice,"paid":amount,"filling":full]){dismiss()}}}}.disabled(store.busy || choice==nil || full==nil || !(1...10000).contains(Int(paid) ?? 0))

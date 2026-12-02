@@ -39,16 +39,20 @@ def snapshot(db, person):
     profile=dict(db.execute("SELECT name,uni,budget FROM people WHERE id=?",(person,)).fetchone())
     meals=[]
     for mid,uni,name,restaurant,icon,lo,hi,minutes,seed,full in MENU:
-        counts=seed.copy()
+        counts=[0]*len(VERDICTS)
+        reported_low=reported_high=None
+        real_full=0
         mine=None
         for v in db.execute("SELECT * FROM votes WHERE meal=?",(mid,)):
             counts[VERDICTS.index(v["verdict"])]+=1
-            full+=v["filling"]
-            lo,hi=min(lo,v["paid"]),max(hi,v["paid"])
+            real_full+=v["filling"]
+            price=v["paid"]
+            reported_low=price if reported_low is None else min(reported_low,price)
+            reported_high=price if reported_high is None else max(reported_high,price)
             if v["person"]==person:
                 mine=dict(verdict=v["verdict"],paid=v["paid"],filling=bool(v["filling"]))
         comments=[dict(r) for r in db.execute("SELECT seq AS id,name AS author,body FROM comments JOIN people ON people.id=comments.person WHERE meal=? ORDER BY seq DESC LIMIT 100",(mid,))]
-        meals.append(dict(id=mid,uni=UNIS[uni],name=name,restaurant=restaurant,icon=icon,low=lo,high=hi,minutes=minutes,counts=counts,full=full,mine=mine,comments=comments))
+        meals.append(dict(id=mid,uni=UNIS[uni],name=name,restaurant=restaurant,icon=icon,low=lo,high=hi,minutes=minutes,counts=counts,full=real_full,sampleCounts=seed,sampleFull=full,reportedLow=reported_low,reportedHigh=reported_high,mine=mine,comments=comments))
     return dict(universities=UNIS,profile=profile,meals=meals)
 
 def valid_text(value,limit):
@@ -59,7 +63,7 @@ def apply(db,person,path,data):
         for key,value in data.items():
             if key=="name" and valid_text(value,48): value=value.strip()
             elif key=="uni" and value in UNIS: pass
-            elif key=="budget" and type(value) is int and 100<=value<=250 and value%50==0: pass
+            elif key=="budget" and type(value) is int and 50<=value<=500 and value%10==0: pass
             else: raise ValueError("Check your profile values.")
             db.execute("UPDATE people SET "+key+"=? WHERE id=?",(value,person))
         return
